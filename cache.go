@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net"
+	"strings"
 	"sync"
 	"time"
 )
@@ -94,7 +95,7 @@ func (c *cache) put(req string, res string) {
 	}
 
 	// ignore uncacheable/unparseable answers
-	ttl := getTTL(res)
+	ttl, val := expireTTL(res)
 	if ttl <= 0 {
 		return
 	}
@@ -136,7 +137,7 @@ func (c *cache) put(req string, res string) {
 	// remove message IDs
 	c.entries[req[2:]] = cacheEntry{
 		deadline: time.Now().Add(ttl),
-		value:    res[2:],
+		value:    val,
 	}
 }
 
@@ -188,7 +189,7 @@ func nameError(res string) bool {
 	return res[3]&0xf == 3
 }
 
-func getTTL(msg string) time.Duration {
+func expireTTL(msg string) (time.Duration, string) {
 	ttl := math.MaxInt32
 
 	qdcount := getUint16(msg[4:])
@@ -197,14 +198,18 @@ func getTTL(msg string) time.Duration {
 	arcount := getUint16(msg[10:])
 	rdcount := ancount + nscount + arcount
 
+	var str strings.Builder
+	str.Grow(len(msg) - 2)
+	str.WriteString(msg[2:12])
 	msg = msg[12:] // skip header
 
 	// skip questions
 	for range qdcount {
 		name := getNameLen(msg)
 		if name < 0 || name+4 > len(msg) {
-			return -1
+			return -1, ""
 		}
+		str.WriteString(msg[:name+4])
 		msg = msg[name+4:]
 	}
 
@@ -212,22 +217,30 @@ func getTTL(msg string) time.Duration {
 	for range rdcount {
 		name := getNameLen(msg)
 		if name < 0 || name+10 > len(msg) {
-			return -1
+			return -1, ""
 		}
 		rtyp := getUint16(msg[name+0:])
 		rttl := getUint32(msg[name+4:])
 		rlen := getUint16(msg[name+8:])
 		if name+10+rlen > len(msg) {
-			return -1
+			return -1, ""
 		}
 		// skip EDNS OPT since it doesn't have a TTL
-		if rtyp != 41 && rttl < ttl {
-			ttl = rttl
+		if rtyp != 41 {
+			if rttl < ttl {
+				ttl = rttl
+			}
+			str.WriteString(msg[:name+4])
+			str.WriteString("\x00\x00\x00\x00")
+			str.WriteString(msg[name+8 : name+10+rlen])
+		} else {
+			str.WriteString(msg[:name+10+rlen])
 		}
 		msg = msg[name+10+rlen:]
 	}
+	str.WriteString(msg)
 
-	return time.Duration(ttl) * time.Second
+	return time.Duration(ttl) * time.Second, str.String()
 }
 
 func getNameLen(msg string) int {
